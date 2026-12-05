@@ -30,6 +30,12 @@ const chrome = devices["Desktop Chrome"];
 // `pnpm build` como `pnpm start` (o `pnpm dev`) heredan las variables de
 // Supabase, NEXTAUTH, etc. que ya están en el entorno del runner de CI, más
 // RESEND_API_KEY, sin depender de la sintaxis POSIX `VAR=val cmd`.
+//
+// RESEND_API_KEY se fuerza a "disabled-for-e2e" para que Next.js no falle
+// durante la page-data collection de /api/cron/* en `next build`. El valor
+// se inyecta tanto en `env` (entorno del proceso hijo sh/pnpm) como con
+// `export` dentro del comando de shell, de modo que los worker processes que
+// Next.js spawnea para la static page collection también lo hereden.
 const webServerEnv: Record<string, string> = {
   ...Object.fromEntries(
     Object.entries(process.env).filter(
@@ -39,23 +45,17 @@ const webServerEnv: Record<string, string> = {
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
-//
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
-const devCmd = "pnpm dev"; // dev no hace page-data collection estática
+// Usamos `export VAR=val` dentro del bloque `sh -c '...'` para garantizar
+// que la variable sea heredada por TODOS los subprocesos que Next.js lanza
+// durante `next build` (workers de page-data collection, etc.).
+// La combinación de:
+//   1. `export RESEND_API_KEY=...` en el comando de shell  → herencia en subprocesos sh
+//   2. `env: webServerEnv`                                 → herencia desde Playwright al proceso raíz
+// cubre todos los casos de propagación de entorno.
+const buildAndStartCmd =
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm build && pnpm start'";
+const devCmd =
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm dev'";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -120,20 +120,15 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // `export VAR=val` dentro de `sh -c '...'` garantiza que la variable
+      // sea visible para todos los subprocesos (incluidos workers de Next.js
+      // para la static page-data collection de /api/cron/*).
+      // `env: webServerEnv` es la capa adicional que inyecta el entorno
+      // completo desde el proceso de Playwright al proceso raíz del comando.
+      command: process.env.E2E_PROD ? buildAndStartCmd : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
-      // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
       env: webServerEnv,
     },
   }),
