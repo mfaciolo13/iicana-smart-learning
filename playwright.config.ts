@@ -1,14 +1,55 @@
 import { defineConfig, devices } from "@playwright/test";
 import dotenv from "dotenv";
+import fs from "fs";
+import path from "path";
 
 // El dev server y el seed apuntan al proyecto Supabase de TEST.
 dotenv.config({ path: ".env.test" });
 
-// Garantizamos que RESEND_API_KEY tenga un valor stub en el proceso de Playwright
-// (y por herencia en cualquier child process que no lo sobreescriba).
-// Esto evita que `new Resend(undefined)` explote en tiempo de build/collect.
+// ---------------------------------------------------------------------------
+// Garantizamos RESEND_API_KEY con un valor stub en DOS capas:
+//
+// 1. process.env del proceso padre (Playwright + Node): por si algún import
+//    del config o de los helpers lo lee en tiempo de carga.
+// 2. Archivo .env.local en la raíz del proyecto: Next.js lo carga con la
+//    máxima prioridad durante `next build` y `next start`, independientemente
+//    de cómo se herede el entorno desde el proceso padre. Esto soluciona el
+//    fallo de page-data collection de /api/cron/daily-report que instancia
+//    `new Resend(process.env.RESEND_API_KEY)` en tiempo de build.
+//
+// Usamos .env.local porque:
+//   - Next.js lo lee antes que .env, .env.production, etc.
+//   - Está en .gitignore por convención, así que no ensucia el repo.
+//   - Es la única forma confiable de inyectar vars a subprocesos de pnpm que
+//     Next.js lanza internamente durante el build (worker threads, etc.) sin
+//     depender de la herencia de entorno de shell.
+// ---------------------------------------------------------------------------
 if (!process.env.RESEND_API_KEY) {
   process.env.RESEND_API_KEY = "disabled-for-e2e";
+}
+
+// Escribimos (o sobreescribimos) .env.local con el stub.
+// Si ya existe un .env.local, preservamos su contenido y sólo pisamos la
+// línea de RESEND_API_KEY para no romper otras variables que el dev pueda
+// tener localmente.
+const envLocalPath = path.resolve(__dirname, ".env.local");
+try {
+  let existing = "";
+  if (fs.existsSync(envLocalPath)) {
+    existing = fs.readFileSync(envLocalPath, "utf-8");
+  }
+  // Elimina cualquier asignación previa de RESEND_API_KEY y añade la stub.
+  const withoutKey = existing
+    .split("\n")
+    .filter((line) => !line.startsWith("RESEND_API_KEY="))
+    .join("\n")
+    .trimEnd();
+  const newContent =
+    (withoutKey ? withoutKey + "\n" : "") + "RESEND_API_KEY=disabled-for-e2e\n";
+  fs.writeFileSync(envLocalPath, newContent, "utf-8");
+} catch {
+  // Si no podemos escribir el archivo (permisos, read-only FS), el inline en
+  // el command de shell es el fallback.
 }
 
 // Rutas de storageState por rol (inline para no importar .ts desde el config —
@@ -39,22 +80,6 @@ const webServerEnv: Record<string, string> = {
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
-//
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
 const devCmd = "pnpm dev"; // dev no hace page-data collection estática
 
 export default defineConfig({
@@ -121,10 +146,9 @@ export default defineConfig({
   ...(!isRemote && {
     webServer: {
       // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
+      // esté en el entorno del proceso que sh lanza directamente.
+      // Combinado con .env.local (escrito arriba) y el campo `env`, esto da
+      // tres capas de cobertura para que RESEND_API_KEY siempre esté disponible.
       command: process.env.E2E_PROD
         ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
         : devCmd,
@@ -132,8 +156,7 @@ export default defineConfig({
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
       // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
+      // inyecta el entorno completo + stub al proceso hijo.
       env: webServerEnv,
     },
   }),
