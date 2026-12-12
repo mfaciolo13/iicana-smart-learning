@@ -30,6 +30,11 @@ const chrome = devices["Desktop Chrome"];
 // `pnpm build` como `pnpm start` (o `pnpm dev`) heredan las variables de
 // Supabase, NEXTAUTH, etc. que ya están en el entorno del runner de CI, más
 // RESEND_API_KEY, sin depender de la sintaxis POSIX `VAR=val cmd`.
+//
+// IMPORTANTE: el campo `env` de Playwright reemplaza *completamente* el
+// entorno del proceso hijo (no hace merge con process.env del runner). Por
+// eso mergeamos manualmente todo process.env aquí, y nos aseguramos de que
+// RESEND_API_KEY esté presente con el valor stub.
 const webServerEnv: Record<string, string> = {
   ...Object.fromEntries(
     Object.entries(process.env).filter(
@@ -39,22 +44,17 @@ const webServerEnv: Record<string, string> = {
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
+// Usamos `export VAR=val` dentro del script sh para que la variable sea
+// heredada por TODOS los sub-procesos que `pnpm build` spawnea internamente
+// (workers de Next.js, turbopack, etc.). La asignación inline `VAR=val cmd`
+// sólo aplica al proceso directo del comando; `export` la propaga a toda la
+// jerarquía de procesos hijos.
 //
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
+// El doble mecanismo (export en el script + campo env del webServer) garantiza
+// cobertura máxima independientemente de cómo Playwright y pnpm propagen el
+// entorno en la versión de CI.
+const buildAndStartCmd =
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm build && pnpm start'";
 const devCmd = "pnpm dev"; // dev no hace page-data collection estática
 
 export default defineConfig({
@@ -120,20 +120,20 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // `export VAR=val` dentro de `sh -c '...'` garantiza que la variable
+      // sea heredada por todos los sub-procesos que pnpm/Next.js spawnean
+      // durante el build (workers de page-data collection, etc.), a diferencia
+      // de la asignación inline `VAR=val cmd` que solo aplica al proceso
+      // directo. Ambos mecanismos se combinan con el campo `env` abajo para
+      // máxima cobertura.
+      command: process.env.E2E_PROD ? buildAndStartCmd : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
-      // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
+      // `env` como campo de Playwright: Playwright pasa este objeto como
+      // `options.env` al spawn del proceso hijo. Como reemplaza el entorno
+      // completo, incluimos todo process.env mergeado con el stub para no
+      // perder PATH, variables de Supabase, NEXTAUTH, etc.
       env: webServerEnv,
     },
   }),
