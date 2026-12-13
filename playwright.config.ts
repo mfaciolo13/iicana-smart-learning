@@ -8,7 +8,7 @@ dotenv.config({ path: ".env.test" });
 // (y por herencia en cualquier child process que no lo sobreescriba).
 // Esto evita que `new Resend(undefined)` explote en tiempo de build/collect.
 if (!process.env.RESEND_API_KEY) {
-  process.env.RESEND_API_KEY = "disabled-for-e2e";
+  process.env.RESEND_API_KEY = "re_disabled_for_e2e_000000000000000000";
 }
 
 // Rutas de storageState por rol (inline para no importar .ts desde el config —
@@ -25,6 +25,11 @@ const isRemote = baseURL !== "http://localhost:3000";
 
 const chrome = devices["Desktop Chrome"];
 
+// La clave stub que se inyecta en todos los procesos hijos. Usamos un valor
+// con el prefijo "re_" porque la SDK de Resend valida que la key empiece con
+// ese prefijo antes de hacer cualquier request real.
+const RESEND_STUB = "re_disabled_for_e2e_000000000000000000";
+
 // Entorno base que se pasa explícitamente al webServer: fusionamos TODO el
 // process.env del proceso padre con la clave stub. De este modo, tanto
 // `pnpm build` como `pnpm start` (o `pnpm dev`) heredan las variables de
@@ -36,7 +41,7 @@ const webServerEnv: Record<string, string> = {
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   ),
-  RESEND_API_KEY: "disabled-for-e2e",
+  RESEND_API_KEY: RESEND_STUB,
 };
 
 // Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
@@ -51,11 +56,15 @@ const webServerEnv: Record<string, string> = {
 //
 // Usamos `sh -c '...'` explícitamente para garantizar la semántica de
 // asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
-const devCmd = "pnpm dev"; // dev no hace page-data collection estática
+//
+// IMPORTANTE: el valor debe tener el prefijo "re_" para pasar la validación
+// del constructor de Resend SDK (que rechaza valores que no empiecen con
+// "re_", arrojando el mismo "Missing API key" aunque el string no esté vacío).
+const buildCmd = `sh -c 'RESEND_API_KEY=${RESEND_STUB} pnpm build'`;
+const startCmd = `sh -c 'RESEND_API_KEY=${RESEND_STUB} pnpm start'`;
+// dev no hace page-data collection estática, pero también inyectamos la key
+// para evitar errores en rutas que se compilan on-demand.
+const devCmd = `sh -c 'RESEND_API_KEY=${RESEND_STUB} pnpm dev'`;
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -126,7 +135,7 @@ export default defineConfig({
       // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
       // que ambos comandos compartan el mismo entorno de shell.
       command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
+        ? `sh -c 'RESEND_API_KEY=${RESEND_STUB} pnpm build && RESEND_API_KEY=${RESEND_STUB} pnpm start'`
         : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
