@@ -36,25 +36,22 @@ const webServerEnv: Record<string, string> = {
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   ),
+  // Forzamos el stub explícitamente como última clave para que sobreescriba
+  // cualquier valor vacío/undefined que pudiera venir del entorno padre.
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
+// Comandos del webServer.
+// IMPORTANTE: NO usamos `sh -c 'VAR=val cmd'` con asignación inline porque
+// algunos runners de GitHub Actions tienen problemas con el quoting de comillas
+// simples anidadas dentro del string que Playwright pasa a `sh -c`. En su lugar,
+// delegamos 100% en el campo `env` del webServer (que Playwright sí propaga
+// correctamente a todos los subprocesos, incluido `next build`) y usamos
+// comandos simples sin wrapping extra de shell.
 //
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
+// Para el caso build+start encadenamos con `&&` directamente; Playwright
+// lanza el command con `sh -c "<command>"` internamente, por lo que `&&` funciona.
+const buildAndStartCmd = "pnpm build && pnpm start";
 const devCmd = "pnpm dev"; // dev no hace page-data collection estática
 
 export default defineConfig({
@@ -120,20 +117,18 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // Usamos los comandos sin asignación inline de variables de entorno.
+      // La variable RESEND_API_KEY (y todas las demás) llega al proceso hijo
+      // a través del campo `env` que se define abajo, que Playwright propaga
+      // de forma confiable independientemente del shell del runner.
+      command: process.env.E2E_PROD ? buildAndStartCmd : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
-      // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
+      // `env` es el mecanismo principal y más confiable para pasar variables
+      // al proceso de next build/start/dev. Incluye el entorno completo del
+      // proceso padre más el stub de RESEND_API_KEY, garantizando que la
+      // page-data collection de /api/cron/* no falle por clave ausente.
       env: webServerEnv,
     },
   }),
