@@ -1,5 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 import dotenv from "dotenv";
+import fs from "fs";
+import path from "path";
 
 // El dev server y el seed apuntan al proyecto Supabase de TEST.
 dotenv.config({ path: ".env.test" });
@@ -9,6 +11,24 @@ dotenv.config({ path: ".env.test" });
 // Esto evita que `new Resend(undefined)` explote en tiempo de build/collect.
 if (!process.env.RESEND_API_KEY) {
   process.env.RESEND_API_KEY = "disabled-for-e2e";
+}
+
+// Escribimos RESEND_API_KEY en .env.test si no estaba ya definida ahí.
+// next build lee .env.test cuando NODE_ENV=test, y también .env.local.
+// Esto garantiza que el value llegue al módulo-scope de /api/cron/class-reminder
+// incluso si pnpm build spawnea un worker de Node.js que no hereda el env del
+// proceso padre de Playwright.
+const envTestPath = path.resolve(".env.test");
+try {
+  const envContent = fs.existsSync(envTestPath)
+    ? fs.readFileSync(envTestPath, "utf-8")
+    : "";
+  if (!envContent.includes("RESEND_API_KEY=")) {
+    fs.appendFileSync(envTestPath, "\nRESEND_API_KEY=disabled-for-e2e\n");
+  }
+} catch {
+  // Si el archivo no es escribible, seguimos adelante — las otras capas
+  // (inline en command + env field) deben ser suficientes.
 }
 
 // Rutas de storageState por rol (inline para no importar .ts desde el config —
@@ -39,22 +59,15 @@ const webServerEnv: Record<string, string> = {
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
+// Usamos `export VAR=val` antes del comando de build para que la variable sea
+// visible en TODOS los subprocesos y workers que pnpm pueda spawnear
+// internamente (p.ej. los workers de Next.js que hacen page-data collection).
+// `export` es POSIX estándar y más robusto que el inline `VAR=val cmd` para
+// procesos que lanzan subshells o node workers con spawn/fork.
 //
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
+// Encadenamos build && start dentro del mismo `sh -c '...'` para que ambos
+// compartan el entorno exportado.
+const buildAndStartCmd = `sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm build && pnpm start'`;
 const devCmd = "pnpm dev"; // dev no hace page-data collection estática
 
 export default defineConfig({
@@ -120,20 +133,17 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // `export VAR=val` dentro de `sh -c '...'` garantiza que la variable
+      // se propague a todos los subprocesos que el comando lance (workers de
+      // Next.js para page-data collection, etc.), a diferencia del inline
+      // `VAR=val cmd` que solo aplica al proceso inmediato.
+      command: process.env.E2E_PROD ? buildAndStartCmd : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
       // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
+      // inyecta el entorno completo + stub al proceso hijo. Combinado con
+      // `export` en el command, garantiza máxima cobertura.
       env: webServerEnv,
     },
   }),
