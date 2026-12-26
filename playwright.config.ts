@@ -7,9 +7,8 @@ dotenv.config({ path: ".env.test" });
 // Garantizamos que RESEND_API_KEY tenga un valor stub en el proceso de Playwright
 // (y por herencia en cualquier child process que no lo sobreescriba).
 // Esto evita que `new Resend(undefined)` explote en tiempo de build/collect.
-if (!process.env.RESEND_API_KEY) {
-  process.env.RESEND_API_KEY = "disabled-for-e2e";
-}
+// Se setea ANTES de cualquier import dinámico que pudiera instanciar Resend.
+process.env.RESEND_API_KEY = process.env.RESEND_API_KEY || "disabled-for-e2e";
 
 // Rutas de storageState por rol (inline para no importar .ts desde el config —
 // el loader de Playwright 1.61 falla al resolver imports .ts en tiempo de config).
@@ -36,6 +35,8 @@ const webServerEnv: Record<string, string> = {
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   ),
+  // Forzamos el stub incondicionalmente: sobrescribe cualquier valor vacío o
+  // ausente que pudiera haber llegado del entorno del runner.
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
@@ -51,11 +52,16 @@ const webServerEnv: Record<string, string> = {
 //
 // Usamos `sh -c '...'` explícitamente para garantizar la semántica de
 // asignación inline en cualquier runner de GitHub Actions con shell POSIX.
+// El flag `export` asegura que la variable se propague a todos los
+// subprocesos lanzados por pnpm (scripts internos, workers de Next, etc.).
 const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm build'";
 const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
-const devCmd = "pnpm dev"; // dev no hace page-data collection estática
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm start'";
+// dev tampoco hace page-data collection estática, pero le aplicamos el mismo
+// tratamiento por consistencia y para cubrir cualquier import top-level.
+const devCmd =
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm dev'";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -120,13 +126,13 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
+      // `sh -c 'export VAR=val && cmd'` es POSIX estándar y garantiza que la
+      // variable esté en el entorno del proceso que sh lanza directamente y
+      // en todos sus subprocesos, sin depender del binario `env` ni de la
+      // propagación de Playwright. `export` es clave: sin él, la asignación
+      // es local al shell pero no se hereda por los hijos lanzados por pnpm.
       command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
+        ? `${buildCmd} && ${startCmd}`
         : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
