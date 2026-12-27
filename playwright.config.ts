@@ -8,7 +8,7 @@ dotenv.config({ path: ".env.test" });
 // (y por herencia en cualquier child process que no lo sobreescriba).
 // Esto evita que `new Resend(undefined)` explote en tiempo de build/collect.
 if (!process.env.RESEND_API_KEY) {
-  process.env.RESEND_API_KEY = "disabled-for-e2e";
+  process.env.RESEND_API_KEY = "re_disabled_for_e2e";
 }
 
 // Rutas de storageState por rol (inline para no importar .ts desde el config —
@@ -36,25 +36,20 @@ const webServerEnv: Record<string, string> = {
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   ),
-  RESEND_API_KEY: "disabled-for-e2e",
+  // Valor con prefijo "re_" para que el constructor de Resend lo acepte
+  // sin lanzar "Missing API key" (valida que empiece con "re_").
+  RESEND_API_KEY: "re_disabled_for_e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
+// `export VAR=val` en lugar de la asignación inline `VAR=val cmd` garantiza
+// que la variable sea visible para TODOS los subprocesos que Next.js spawne
+// durante la page-data collection (workers, lambdas de edge, etc.), no solo
+// para el proceso directo de pnpm.
 //
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
+// Encadenamos build && start dentro del mismo `sh -c '...'` para que ambos
+// compartan el mismo entorno de shell exportado.
+const buildAndStartCmd =
+  "sh -c 'export RESEND_API_KEY=re_disabled_for_e2e && pnpm build && pnpm start'";
 const devCmd = "pnpm dev"; // dev no hace page-data collection estática
 
 export default defineConfig({
@@ -120,20 +115,19 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // `export VAR=val` dentro de `sh -c '...'` es más robusto que la
+      // asignación inline `VAR=val cmd` porque `export` marca la variable
+      // como parte del entorno que se propaga a TODOS los subprocesos hijos,
+      // incluyendo los workers de Next.js que realizan la page-data
+      // collection de /api/cron/* donde se instancia `new Resend(key)`.
+      command: process.env.E2E_PROD ? buildAndStartCmd : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
       // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
+      // inyecta el entorno completo + stub al proceso hijo. Combinado con
+      // `export` en el command, garantiza máxima cobertura en todos los
+      // subprocesos del build.
       env: webServerEnv,
     },
   }),
