@@ -36,26 +36,31 @@ const webServerEnv: Record<string, string> = {
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   ),
+  // Forzamos el stub incondicionalmente: sobreescribe cualquier valor vacío
+  // que pudiera haber llegado del entorno o de .env.test.
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
-//
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
-const devCmd = "pnpm dev"; // dev no hace page-data collection estática
+// Estrategia de comando:
+// - Usamos `export VAR=val` antes del comando dentro de `sh -c '...'` para
+//   que la asignación esté en el entorno del shell *antes* de que pnpm/node
+//   fork el proceso de Next.js. `export` garantiza que los subprocesos
+//   (incluido el worker de page-data collection de Next.js) hereden la
+//   variable, cosa que la asignación inline `VAR=val cmd` no garantiza en
+//   todos los shells cuando `cmd` es un script de Node que a su vez forkea.
+// - Separamos build y start en dos invocaciones `sh -c` encadenadas con `&&`
+//   al nivel de shell del runner (no dentro de un único sh -c) para que cada
+//   proceso herede el entorno correctamente desde el campo `env` de webServer.
+const buildAndStartCmd = [
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm build'",
+  "&&",
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm start'",
+].join(" ");
+
+// dev no hace page-data collection estática, pero exportamos la variable
+// igualmente por consistencia.
+const devCmd =
+  "sh -c 'export RESEND_API_KEY=disabled-for-e2e && pnpm dev'";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -120,20 +125,18 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // `export VAR=val && cmd` dentro de `sh -c '...'` garantiza que la
+      // variable se propaga a *todos* los subprocesos que Next.js forkea
+      // durante el build (incluido el worker de page-data collection de
+      // /api/cron/class-reminder que instancia Resend en top-level).
+      command: process.env.E2E_PROD ? buildAndStartCmd : devCmd,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
-      // `env` como campo de Playwright: capa adicional de seguridad que
-      // inyecta el entorno completo + stub al proceso hijo. Combinado con la
-      // asignación inline en `command`, garantiza máxima cobertura.
+      // `env` como campo de Playwright: capa adicional que inyecta el
+      // entorno completo + stub al proceso hijo lanzado por Playwright.
+      // Combinado con `export` en el comando, garantiza máxima cobertura
+      // independientemente de cómo pnpm propague el entorno internamente.
       env: webServerEnv,
     },
   }),
