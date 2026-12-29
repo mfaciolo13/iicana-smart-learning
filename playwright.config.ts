@@ -39,23 +39,41 @@ const webServerEnv: Record<string, string> = {
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
+// ---------------------------------------------------------------------------
+// Selección del comando del webServer
+// ---------------------------------------------------------------------------
+// El job de CI "build local + Supabase de test" corre `next build` ANTES de
+// lanzar Playwright. Si ese step no recibe RESEND_API_KEY, la page-data
+// collection de /api/cron/* falla con "Missing API key".
 //
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
+// Para cubrir todos los escenarios posibles usamos la siguiente lógica:
+//
+//   - E2E_PROD=1  → build + start (modo producción explícito)
+//   - E2E_DEV=1   → pnpm dev      (modo dev explícito)
+//   - default     → build + start (igual que E2E_PROD: "build local" en CI
+//                   es siempre build+start, y es el caso más seguro porque
+//                   garantiza que el stub llega al `next build` del webServer)
+//
+// En TODOS los casos inyectamos RESEND_API_KEY=disabled-for-e2e inline
+// (asignación POSIX) Y a través del campo `env` del webServer como doble
+// garantía. La asignación inline es la más robusta porque precede directamente
+// al binario que sh ejecuta, sin depender de la propagación de Playwright a
+// través de pnpm.
+//
+// Nota: usamos `sh -c '...'` explícitamente para garantizar la semántica de
 // asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
-const devCmd = "pnpm dev"; // dev no hace page-data collection estática
+
+function buildWebServerCommand(): string {
+  const stub = "RESEND_API_KEY=disabled-for-e2e";
+
+  if (process.env.E2E_DEV === "1") {
+    // pnpm dev también puede arrancar con un build interno; lo protegemos igual.
+    return `sh -c '${stub} pnpm dev'`;
+  }
+
+  // E2E_PROD=1 ó default (CI "build local"): build → start.
+  return `sh -c '${stub} pnpm build && ${stub} pnpm start'`;
+}
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -120,17 +138,14 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // buildWebServerCommand() siempre inyecta RESEND_API_KEY inline y
+      // defaultea a build+start (el modo correcto para CI "build local").
+      // Sólo usa pnpm dev cuando E2E_DEV=1 está explícitamente seteado.
+      command: buildWebServerCommand(),
       url: "http://localhost:3000",
       reuseExistingServer: false,
-      timeout: process.env.E2E_PROD ? 180_000 : 120_000,
+      // build+start necesita más tiempo que dev (180s vs 120s).
+      timeout: process.env.E2E_DEV === "1" ? 120_000 : 180_000,
       // `env` como campo de Playwright: capa adicional de seguridad que
       // inyecta el entorno completo + stub al proceso hijo. Combinado con la
       // asignación inline en `command`, garantiza máxima cobertura.
