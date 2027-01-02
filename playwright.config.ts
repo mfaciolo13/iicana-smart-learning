@@ -30,32 +30,31 @@ const chrome = devices["Desktop Chrome"];
 // `pnpm build` como `pnpm start` (o `pnpm dev`) heredan las variables de
 // Supabase, NEXTAUTH, etc. que ya están en el entorno del runner de CI, más
 // RESEND_API_KEY, sin depender de la sintaxis POSIX `VAR=val cmd`.
+//
+// IMPORTANTE: webServerEnv se construye DESPUÉS del bloque if de arriba, por
+// lo que process.env.RESEND_API_KEY ya tiene el valor stub en este punto.
 const webServerEnv: Record<string, string> = {
   ...Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined
     )
   ),
+  // Forzamos el stub explícitamente como última clave para que siempre
+  // sobreescriba cualquier valor vacío/undefined que pudiera haber llegado
+  // del entorno del runner.
   RESEND_API_KEY: "disabled-for-e2e",
 };
 
-// Playwright ejecuta el `command` del webServer con `sh -c "<command>"` en
-// Linux/macOS. La forma más robusta y portable de garantizar que
-// RESEND_API_KEY llegue al proceso de `next build` (donde se hace la
-// page-data collection de /api/cron/* que instancia Resend) es incrustarla
-// directamente en la cadena de comando como asignación de variable de shell
-// POSIX (`VAR=val cmd`). Esto es más confiable que depender del binario `env`
-// (que puede no estar en PATH en algunos runners) o del campo `env` del
-// webServer (que Playwright puede no propagar a todos los subprocesos de pnpm
-// según la versión del package manager).
+// Todos los comandos usan `sh -c 'RESEND_API_KEY=... cmd'` para garantizar que
+// la variable llegue al proceso de Next.js incluso si Playwright no propaga
+// correctamente el campo `env` a subprocesos de pnpm (comportamiento que varía
+// según versión de pnpm y del runner).
 //
-// Usamos `sh -c '...'` explícitamente para garantizar la semántica de
-// asignación inline en cualquier runner de GitHub Actions con shell POSIX.
-const buildCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build'";
-const startCmd =
-  "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm start'";
-const devCmd = "pnpm dev"; // dev no hace page-data collection estática
+// La bifurcación E2E_PROD elige entre build+start (producción local) y dev
+// (desarrollo). En ambos casos el stub se inyecta inline en el comando de shell.
+const webServerCommand = process.env.E2E_PROD
+  ? "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'"
+  : "sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm dev'";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -120,14 +119,12 @@ export default defineConfig({
 
   ...(!isRemote && {
     webServer: {
-      // `sh -c 'VAR=val cmd'` es POSIX estándar y garantiza que la variable
-      // esté en el entorno del proceso que sh lanza directamente, sin
-      // depender del binario `env` ni de la propagación de Playwright.
-      // Para el caso `&&`, encadenamos dentro del mismo `sh -c '...'` para
-      // que ambos comandos compartan el mismo entorno de shell.
-      command: process.env.E2E_PROD
-        ? `sh -c 'RESEND_API_KEY=disabled-for-e2e pnpm build && RESEND_API_KEY=disabled-for-e2e pnpm start'`
-        : devCmd,
+      // `sh -c 'VAR=val cmd'` es POSIX estándar. Al incluir el stub en la
+      // cadena de shell para TODOS los comandos (build, start y dev), nos
+      // aseguramos de que Next.js siempre vea RESEND_API_KEY en la
+      // page-data collection, independientemente de cómo pnpm propague el
+      // campo `env` de Playwright.
+      command: webServerCommand,
       url: "http://localhost:3000",
       reuseExistingServer: false,
       timeout: process.env.E2E_PROD ? 180_000 : 120_000,
